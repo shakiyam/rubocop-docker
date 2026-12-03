@@ -76,6 +76,11 @@ trivy: build ## Scan Docker image for vulnerabilities
 	@echo -e "\033[36m$@\033[0m"
 	@./tools/trivy.sh image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 ghcr.io/shakiyam/rubocop | sed -n '/^Total:/,$$p'
 
+# --image-src remote skips a same-named local build, which trivy prefers by default
+trivy_published: ## Scan published Docker image for vulnerabilities
+	@echo -e "\033[36m$@\033[0m"
+	@./tools/trivy.sh image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --image-src remote ghcr.io/shakiyam/rubocop:latest | sed -n '/^Total:/,$$p'
+
 yamlfmt: ## Format YAML files
 	@echo -e "\033[36m$@\033[0m"
 	@./tools/yamlfmt.sh .rubocop.yml .github/zizmor.yml .github/workflows/*.yml

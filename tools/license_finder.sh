@@ -1,0 +1,92 @@
+#!/bin/bash
+set -Eeu -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+readonly SCRIPT_DIR
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR"/colored_echo.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR"/container_engine.sh
+
+CONTAINER_ENGINE=$(detect_container_engine)
+readonly CONTAINER_ENGINE
+if [[ $CONTAINER_ENGINE == docker ]]; then
+  ENGINE_OPTS=(-u "$(id -u):$(id -g)")
+else
+  # The image runs as a non-root USER, which rootless Podman maps to a subuid that
+  # cannot read the caller's private files; keep-id plus -u runs as the caller instead.
+  ENGINE_OPTS=(--security-opt label=disable --userns=keep-id -u "$(id -u):$(id -g)")
+fi
+readonly ENGINE_OPTS
+
+from_image=""
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --from-image)
+      from_image="$2"
+      shift 2
+      ;;
+    --from-image=*)
+      from_image="${1#*=}"
+      shift
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+readonly FROM_IMAGE="$from_image"
+
+temp_container=""
+temp_dir=""
+
+cleanup() {
+  if [[ -n "$temp_container" ]]; then
+    $CONTAINER_ENGINE rm -f "$temp_container" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$temp_dir" ]]; then
+    rm -rf "$temp_dir"
+  fi
+}
+trap cleanup EXIT
+
+if [[ -n "$FROM_IMAGE" ]]; then
+  temp_container="lf_gems_$(uuidgen | head -c8)"
+  temp_dir=$(mktemp -d)
+  $CONTAINER_ENGINE create --name "$temp_container" "$FROM_IMAGE" >/dev/null
+  bundle_path=/usr/local/bundle
+  while IFS='=' read -r key value; do
+    if [[ "$key" == "BUNDLE_APP_CONFIG" ]]; then
+      bundle_path="$value"
+      break
+    fi
+  done < <($CONTAINER_ENGINE inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$FROM_IMAGE")
+  readonly BUNDLE_PATH="$bundle_path"
+  $CONTAINER_ENGINE cp "$temp_container":"$BUNDLE_PATH" "$temp_dir"/bundle
+  RUBY_GEM_DIR=$($CONTAINER_ENGINE run --rm --entrypoint ruby "$FROM_IMAGE" -e 'puts Gem.default_dir' 2>/dev/null | tr -d '\r')
+  readonly RUBY_GEM_DIR
+  if [[ -n "$RUBY_GEM_DIR" ]] && $CONTAINER_ENGINE cp "$temp_container":"$RUBY_GEM_DIR" "$temp_dir"/ruby_gems 2>/dev/null; then
+    cp -rn "$temp_dir"/ruby_gems/specifications/* "$temp_dir"/bundle/specifications/ 2>/dev/null || true
+    cp -rn "$temp_dir"/ruby_gems/gems/* "$temp_dir"/bundle/gems/ 2>/dev/null || true
+    cp -rn "$temp_dir"/ruby_gems/extensions/* "$temp_dir"/bundle/extensions/ 2>/dev/null || true
+    rm -rf "$temp_dir"/ruby_gems
+  fi
+  $CONTAINER_ENGINE rm -f "$temp_container" >/dev/null
+fi
+
+BUNDLE_MOUNT=()
+if [[ -n "$temp_dir" ]]; then
+  BUNDLE_MOUNT=(-v "$temp_dir"/bundle:/usr/local/bundle:ro)
+fi
+readonly BUNDLE_MOUNT
+
+$CONTAINER_ENGINE container run \
+  --name "license_finder_$(uuidgen | head -c8)" \
+  --rm \
+  -t \
+  "${ENGINE_OPTS[@]}" \
+  -v "$PWD":/scan:ro \
+  "${BUNDLE_MOUNT[@]}" \
+  ghcr.io/shakiyam/license_finder "${args[@]+${args[@]}}"
